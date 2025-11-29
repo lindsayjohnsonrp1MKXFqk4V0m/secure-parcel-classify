@@ -1,10 +1,26 @@
-import { useState } from "react";
+import { useState, useEffect, type FormEvent } from "react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Wallet, ArrowLeft, Package, Lock, CheckCircle2, Loader2 } from "lucide-react";
+import type { ContractTransactionResponse } from "ethers";
 import { useToast } from "@/hooks/use-toast";
+import {
+  connectWallet,
+  getWalletAddress,
+  formatAddress,
+  getParcelShieldContract,
+  getParcelShieldAddress,
+  switchToSepolia,
+} from "@/lib/wallet";
+import {
+  initializeFHE,
+  encryptWeight,
+  decryptClassification,
+  classificationToLabel,
+  getWeightRange
+} from "@/lib/fhe";
 
 interface DashboardProps {
   onBack: () => void;
@@ -12,6 +28,24 @@ interface DashboardProps {
 
 type Step = 'input' | 'encrypting' | 'generating-proof' | 'submitting' | 'completed';
 type Classification = 'S' | 'M' | 'L' | 'XL' | null;
+const CONTRACT_ADDRESS_ERROR =
+  "ParcelShield contract address is not configured. Update VITE_PARCEL_SHIELD_ADDRESS in your .env file after deploying the contract.";
+
+const getErrorMessage = (error: unknown, fallback = "Unknown error"): string => {
+  if (error instanceof Error && error.message) {
+    return error.message;
+  }
+  if (typeof error === "string") {
+    return error;
+  }
+  if (error && typeof error === "object" && "message" in error) {
+    const message = (error as { message?: unknown }).message;
+    if (typeof message === "string") {
+      return message;
+    }
+  }
+  return fallback;
+};
 
 export const Dashboard = ({ onBack }: DashboardProps) => {
   const [walletConnected, setWalletConnected] = useState(false);
@@ -19,22 +53,71 @@ export const Dashboard = ({ onBack }: DashboardProps) => {
   const [weight, setWeight] = useState("");
   const [currentStep, setCurrentStep] = useState<Step>('input');
   const [classification, setClassification] = useState<Classification>(null);
+  const [fheInitialized, setFheInitialized] = useState(false);
+  const [contractError, setContractError] = useState<string | null>(() => {
+    try {
+      getParcelShieldAddress();
+      return null;
+    } catch (error) {
+      return getErrorMessage(error, CONTRACT_ADDRESS_ERROR);
+    }
+  });
   const { toast } = useToast();
 
-  const connectWallet = () => {
-    // Simulated wallet connection
-    const mockAddress = "0x" + Math.random().toString(16).substr(2, 40);
-    setWalletAddress(mockAddress);
-    setWalletConnected(true);
-    toast({
-      title: "Wallet Connected",
-      description: "Successfully connected to your wallet",
-    });
+  // Check if wallet is already connected on mount
+  useEffect(() => {
+    const checkWallet = async () => {
+      const address = await getWalletAddress();
+      if (address) {
+        setWalletAddress(address);
+        setWalletConnected(true);
+      }
+    };
+    checkWallet();
+
+    // Initialize FHE SDK in background
+    initializeFHE()
+      .then(() => {
+        setFheInitialized(true);
+        console.log('[Dashboard] FHE SDK initialized');
+      })
+      .catch((error) => {
+        console.error('[Dashboard] FHE initialization failed:', error);
+        toast({
+          title: "Initialization Error",
+          description: "Failed to initialize FHE SDK. Please refresh the page.",
+          variant: "destructive",
+        });
+      });
+  }, [toast]);
+
+  const handleConnectWallet = async () => {
+    try {
+      // Switch to Sepolia first
+      await switchToSepolia();
+
+      // Connect wallet
+      const address = await connectWallet();
+      setWalletAddress(address);
+      setWalletConnected(true);
+
+      toast({
+        title: "Wallet Connected",
+        description: `Connected to ${formatAddress(address)}`,
+      });
+    } catch (error) {
+      console.error('[Dashboard] Wallet connection failed:', error);
+      toast({
+        title: "Connection Failed",
+        description: getErrorMessage(error, "Failed to connect wallet"),
+        variant: "destructive",
+      });
+    }
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
+  const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    
+
     if (!walletConnected) {
       toast({
         title: "Wallet Not Connected",
@@ -44,40 +127,133 @@ export const Dashboard = ({ onBack }: DashboardProps) => {
       return;
     }
 
-    if (!weight || parseFloat(weight) <= 0) {
+    if (!fheInitialized) {
       toast({
-        title: "Invalid Weight",
-        description: "Please enter a valid weight value",
+        title: "FHE Not Ready",
+        description: "FHE SDK is still initializing. Please wait a moment.",
         variant: "destructive",
       });
       return;
     }
 
-    // Simulate the workflow
-    setCurrentStep('encrypting');
-    await new Promise(resolve => setTimeout(resolve, 1500));
-    
-    setCurrentStep('generating-proof');
-    await new Promise(resolve => setTimeout(resolve, 1500));
-    
-    setCurrentStep('submitting');
-    await new Promise(resolve => setTimeout(resolve, 2000));
-    
-    // Determine classification based on weight
+    if (contractError) {
+      toast({
+        title: "Contract Not Configured",
+        description: contractError,
+        variant: "destructive",
+      });
+      return;
+    }
+
     const weightNum = parseFloat(weight);
-    let result: Classification;
-    if (weightNum < 5) result = 'S';
-    else if (weightNum < 15) result = 'M';
-    else if (weightNum < 30) result = 'L';
-    else result = 'XL';
-    
-    setClassification(result);
-    setCurrentStep('completed');
-    
-    toast({
-      title: "Classification Complete",
-      description: `Your parcel has been classified as size ${result}`,
-    });
+    if (!weight || weightNum <= 0) {
+      toast({
+        title: "Invalid Weight",
+        description: "Please enter a valid weight value (in kg)",
+        variant: "destructive",
+      });
+      return;
+    }
+
+    let contractAddress: string;
+    try {
+      contractAddress = getParcelShieldAddress();
+      if (contractError) {
+        setContractError(null);
+      }
+    } catch (error) {
+      const message = getErrorMessage(error, CONTRACT_ADDRESS_ERROR);
+      setContractError(message);
+      toast({
+        title: "Contract Not Configured",
+        description: message,
+        variant: "destructive",
+      });
+      return;
+    }
+
+    try {
+      // Step 1: Encrypting weight
+      setCurrentStep('encrypting');
+      const weightInGrams = Math.floor(weightNum * 1000); // Convert kg to grams
+
+      const { handles, inputProof } = await encryptWeight(
+        weightInGrams,
+        contractAddress,
+        walletAddress
+      );
+
+      console.log('[Dashboard] Weight encrypted:', { weightInGrams, handle: handles[0] });
+
+      // Step 2: Generating ZK proof (already done in encrypt step)
+      setCurrentStep('generating-proof');
+      await new Promise(resolve => setTimeout(resolve, 500)); // Brief pause for UX
+
+      // Step 3: Submitting to blockchain
+      setCurrentStep('submitting');
+      const contract = await getParcelShieldContract(true);
+
+      const tx = await contract.classifyParcelPublic(handles[0], inputProof) as ContractTransactionResponse;
+      console.log('[Dashboard] Transaction sent:', tx.hash);
+
+      toast({
+        title: "Transaction Submitted",
+        description: "Waiting for confirmation...",
+      });
+
+      const receipt = await tx.wait();
+      if (!receipt) {
+        throw new Error('Transaction was not mined');
+      }
+      console.log('[Dashboard] Transaction confirmed:', receipt);
+
+      // Step 4: Decrypt and display result
+      let classificationHandle: string | undefined;
+      for (const log of receipt.logs) {
+        try {
+          const parsed = contract.interface.parseLog(log);
+          if (parsed?.name === 'ParcelClassified') {
+            const handle = parsed.args?.classificationHandle;
+            if (typeof handle === "string") {
+              classificationHandle = handle;
+              break;
+            }
+          }
+        } catch {
+          // Ignore logs that do not belong to the ParcelShield contract
+        }
+      }
+
+      if (!classificationHandle) {
+        throw new Error('Classification event not found');
+      }
+
+      // Decrypt classification
+      const classificationValue = await decryptClassification(
+        classificationHandle,
+        contractAddress
+      );
+
+      const result = classificationToLabel(classificationValue);
+      setClassification(result);
+      setCurrentStep('completed');
+
+      toast({
+        title: "Classification Complete",
+        description: `Your parcel has been classified as size ${result}`,
+      });
+
+    } catch (error) {
+      console.error('[Dashboard] Classification failed:', error);
+
+      setCurrentStep('input');
+
+      toast({
+        title: "Classification Failed",
+        description: getErrorMessage(error, "An error occurred during classification"),
+        variant: "destructive",
+      });
+    }
   };
 
   const reset = () => {
@@ -101,7 +277,7 @@ export const Dashboard = ({ onBack }: DashboardProps) => {
           
           {!walletConnected ? (
             <Button
-              onClick={connectWallet}
+              onClick={handleConnectWallet}
               className="bg-gradient-primary hover:opacity-90 text-primary-foreground"
             >
               <Wallet className="w-4 h-4 mr-2" />
@@ -111,7 +287,7 @@ export const Dashboard = ({ onBack }: DashboardProps) => {
             <div className="px-4 py-2 rounded-lg bg-secondary/50 backdrop-blur-sm border border-primary/20">
               <p className="text-sm text-muted-foreground">Connected</p>
               <p className="text-sm font-mono text-foreground">
-                {walletAddress.slice(0, 6)}...{walletAddress.slice(-4)}
+                {formatAddress(walletAddress)}
               </p>
             </div>
           )}
@@ -154,14 +330,21 @@ export const Dashboard = ({ onBack }: DashboardProps) => {
                 </div>
                 
                 {currentStep === 'input' && (
-                  <Button 
-                    type="submit" 
-                    className="w-full bg-gradient-primary hover:opacity-90 text-primary-foreground"
-                    disabled={!walletConnected}
-                  >
-                    <Lock className="w-4 h-4 mr-2" />
-                    Encrypt & Submit
-                  </Button>
+                  <>
+                    <Button 
+                      type="submit" 
+                      className="w-full bg-gradient-primary hover:opacity-90 text-primary-foreground"
+                      disabled={!walletConnected || !!contractError}
+                    >
+                      <Lock className="w-4 h-4 mr-2" />
+                      Encrypt & Submit
+                    </Button>
+                    {contractError && (
+                      <p className="text-sm text-destructive mt-2">
+                        {contractError}
+                      </p>
+                    )}
+                  </>
                 )}
 
                 {currentStep === 'completed' && (
@@ -216,6 +399,9 @@ export const Dashboard = ({ onBack }: DashboardProps) => {
                     </div>
                     <p className="text-sm text-muted-foreground">
                       Your parcel has been classified as size <span className="font-semibold text-accent">{classification}</span>
+                    </p>
+                    <p className="text-xs text-accent/80 mt-1">
+                      Weight range: {getWeightRange(classification)}
                     </p>
                     <p className="text-xs text-muted-foreground mt-2">
                       Original weight remains encrypted on-chain

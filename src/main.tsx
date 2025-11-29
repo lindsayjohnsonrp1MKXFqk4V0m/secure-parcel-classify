@@ -1,4 +1,5 @@
 import { createRoot } from "react-dom/client";
+import "./polyfills/node";
 import App from "./App.tsx";
 import "./index.css";
 
