@@ -24,3 +24,10 @@ dist-ssr
 *.sw?
 .vercel
 .env
+.claude
+
+# Hardhat
+artifacts
+cache
+build-info
+fhevmTemp
